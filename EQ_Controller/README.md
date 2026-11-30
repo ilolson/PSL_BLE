@@ -5,12 +5,62 @@ A macOS terminal companion for the `sdmay27-19` ioAmp200W RP2350 firmware and TI
 ## Build
 
 ```sh
-cd ~/Desktop/EQ_Controller
+cd ~/Desktop/PSL_BLE/EQ_Controller
 cmake -S . -B build
 cmake --build build
 ```
 
 The build uses Apple's libcurl and Homebrew's `cmake`, `pkg-config`, and `json-c`.
+The executable includes json-c and can be copied out of the build directory and
+run on a compatible Mac. To make it available from any Terminal directory on an
+Apple Silicon Mac with Homebrew on your PATH, install it with:
+
+```sh
+cmake --install build --prefix /opt/homebrew
+eqctl
+```
+
+## Run the terminal app
+
+```sh
+./build/eqctl
+```
+
+Connect the ioAmp200W boards over USB. Select one or more board numbers, or enter `all`. The app groups the firmware’s two serial interfaces by physical USB device. Use `r` to rescan after connecting or disconnecting a board. Mode 1 also previews presets without a connected board.
+
+| Mode | Input |
+| --- | --- |
+| 1. Default | Flat EQ or an existing preset JSON file |
+| 2. Voltage matched | Speaker-output RMS voltage over USB serial |
+| 3. Current matched | Speaker-output RMS current over USB serial |
+| 4. Real power matched | Firmware's active-power estimate from the sampled speaker voltage and current |
+| 5. Microphone matched | MacBook microphone or an external macOS audio input |
+
+### Measure and apply
+
+1. Use mode 1 to apply flat EQ before starting a matching pass. The matching presets replace the DAC’s existing EQ.
+2. Play equal-level test tones at 125, 630, and 2500 Hz at a low, fixed playback volume. Route playback to each named amplifier in macOS Sound settings when prompted. Play one board at a time and use the same output volume throughout. The app waits for you to start each tone before capturing.
+3. Review the measured, target, and predicted levels and the estimated DAC response. With multiple boards, the target at each frequency is the lowest board reading. With a single board, the lowest of its three readings is the target at all three frequencies. The fit uses three peaking filters with up to 12 dB of cut each.
+4. Stop playback on all selected boards and type `apply`. The app checks that each board is idle at the previewed sample rate, holds the amp off during the register writes, and restores its original amp mode after verification. Type `measure` afterward for a second pass that shows the measured change and distance from target.
+
+Generate the included 30-second, −30 dBFS peak stereo tones and play them from a second terminal while the app prompts for measurements:
+
+```sh
+for hz in 125 630 2500; do
+  ./build/eqctl test-tone "$hz" > "/tmp/ioamp-${hz}.wav"
+done
+afplay /tmp/ioamp-125.wav
+```
+
+Microphone mode requires FFmpeg with AVFoundation and microphone access for Terminal. Select the audio index for the MacBook mic or an external microphone from the list. Keep microphone placement and gain consistent. The firmware’s onboard microphone reports snapshots, so mode 5 uses a macOS audio input for its three-second RMS captures.
+
+### Firmware compatibility
+
+The app uses the CDC protocol in `~/Desktop/sdmay27-19/firmware`. The source checked for this integration has a 64-byte transmit FIFO at USB full speed, which can truncate identification, status, and telemetry lines. Apply the included patch to that firmware checkout, then rebuild and flash the production firmware using your normal board workflow if your current build has the smaller FIFO. USB packet size stays at 64 bytes.
+
+```sh
+git -C ~/Desktop/sdmay27-19 apply "$PWD/sdmay27-cdc-tx.patch"
+```
 
 ## Generate and preview a preset on the M5
 

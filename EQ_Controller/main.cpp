@@ -14,10 +14,15 @@
 #include <memory>
 #include <numbers>
 #include <stdexcept>
+#include <sstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/serial/IOSerialKeys.h>
 #include <curl/curl.h>
 #include <json-c/json.h>
 #include <fcntl.h>
@@ -96,18 +101,23 @@ Filters design(json_object* preset, int rate) {
     return filters;
 }
 
+double response_db(const Filters& filters, int rate, int hz) {
+    const auto z = std::polar(1.0, -2 * std::numbers::pi * hz / rate);
+    double gain = 0;
+    for (const auto& w : filters) {
+        const auto numerator = w[0] / q31 + (2.0 * w[1] / q31) * z + (w[2] / q31) * z * z;
+        const auto denominator = 1.0 - (2.0 * w[3] / q31) * z - (w[4] / q31) * z * z;
+        gain += 20 * std::log10(std::abs(numerator / denominator));
+    }
+    return std::abs(gain) < 0.005 ? 0 : gain;
+}
+
 void preview(const Filters& filters, int rate) {
     std::cout << "Estimated DAC EQ response at " << rate << " Hz\n";
     for (int hz : {40, 80, 160, 315, 630, 1250, 2500, 5000, 10000, 16000}) {
-        const auto z = std::polar(1.0, -2 * std::numbers::pi * hz / rate);
-        double gain = 0;
-        for (const auto& w : filters) {
-            const auto numerator = w[0] / q31 + (2.0 * w[1] / q31) * z + (w[2] / q31) * z * z;
-            const auto denominator = 1.0 - (2.0 * w[3] / q31) * z - (w[4] / q31) * z * z;
-            gain += 20 * std::log10(std::abs(numerator / denominator));
-        }
-        if (std::abs(gain) < 0.005) gain = 0;
-        std::cout << std::setw(5) << hz << " Hz  " << std::fixed << std::setprecision(2) << gain << " dB\n";
+        const double gain = response_db(filters, rate, hz);
+        std::cout << std::setw(5) << hz << " Hz  " << std::fixed << std::setprecision(2)
+                  << std::setw(7) << gain << " dB  " << std::string(std::min(30, int(std::round(std::abs(gain)))), gain < 0 ? '-' : '+') << '\n';
     }
 }
 
@@ -166,6 +176,15 @@ class Serial {
     int fd_ = -1;
     std::string pending_;
 
+    bool ready(short events) const {
+        pollfd port{fd_, events, 0};
+        const int result = poll(&port, 1, 50);
+        if (result < 0 && errno == EINTR) return false;
+        if (result < 0 || (port.revents & (POLLERR | POLLNVAL | POLLHUP)))
+            fail("Serial connection closed");
+        return (port.revents & events) != 0;
+    }
+
 public:
     explicit Serial(const char* path) {
         fd_ = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
@@ -190,37 +209,41 @@ public:
     Serial& operator=(const Serial&) = delete;
     ~Serial() { close(fd_); }
 
+    std::string read_line(std::chrono::steady_clock::time_point deadline) {
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto end = pending_.find('\n');
+            if (end != std::string::npos) {
+                auto line = pending_.substr(0, end);
+                pending_.erase(0, end + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                return line;
+            }
+            if (pending_.size() > 4096) fail("Serial response exceeded line limit");
+            if (!ready(POLLIN)) continue;
+            char buffer[1024];
+            const auto n = read(fd_, buffer, sizeof buffer);
+            if (n < 0 && errno != EAGAIN && errno != EINTR) fail("Serial read failed");
+            if (n > 0) pending_.append(buffer, n);
+        }
+        fail("Timed out waiting for USB serial data");
+    }
+
     std::string command(std::string request, std::string_view prefix) {
         request += '\n';
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         size_t sent = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
-            pollfd port{fd_, sent < request.size() ? short(POLLOUT) : short(POLLIN), 0};
-            const int ready = poll(&port, 1, 50);
-            if (ready < 0 && errno == EINTR) continue;
-            if (ready < 0 || (port.revents & (POLLERR | POLLNVAL | POLLHUP)))
-                fail("Serial connection closed");
-            if (port.revents & POLLOUT) {
-                const auto n = write(fd_, request.data() + sent, request.size() - sent);
-                if (n > 0) sent += n;
-                else if (n < 0 && errno != EAGAIN && errno != EINTR) fail("Serial write failed");
-            }
-            if (port.revents & POLLIN) {
-                char buffer[1024];
-                const auto n = read(fd_, buffer, sizeof buffer);
-                if (n < 0 && errno != EAGAIN && errno != EINTR) fail("Serial read failed");
-                if (n > 0) pending_.append(buffer, n);
-                for (auto end = pending_.find('\n'); end != std::string::npos; end = pending_.find('\n')) {
-                    auto line = pending_.substr(0, end);
-                    pending_.erase(0, end + 1);
-                    if (!line.empty() && line.back() == '\r') line.pop_back();
-                    if (line.starts_with("ERR")) fail(line);
-                    if (line.starts_with(prefix)) return line;
-                }
-                if (pending_.size() > 4096) fail("Serial response exceeded line limit");
-            }
+        while (sent < request.size()) {
+            if (std::chrono::steady_clock::now() >= deadline) fail("Timed out writing USB serial command");
+            if (!ready(POLLOUT)) continue;
+            const auto n = write(fd_, request.data() + sent, request.size() - sent);
+            if (n > 0) sent += n;
+            else if (n < 0 && errno != EAGAIN && errno != EINTR) fail("Serial write failed");
         }
-        fail("Timed out waiting for USB serial response to " + request.substr(0, request.size() - 1));
+        while (true) {
+            auto line = read_line(deadline);
+            if (line.starts_with("ERR")) fail(line);
+            if (line.starts_with(prefix)) return line;
+        }
     }
 
     int read_reg(int page, int addr) {
@@ -334,13 +357,450 @@ Json load(const std::string& path) {
     return parse(data);
 }
 
+std::vector<std::string> ports() {
+    std::vector<std::string> paths;
+    for (const auto& entry : std::filesystem::directory_iterator("/dev")) {
+        if (entry.path().filename().string().starts_with("cu.usbmodem"))
+            paths.push_back(entry.path().string());
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
+}
+
+uint64_t usb_device_id(const std::string& path) {
+    auto matching = IOServiceMatching(kIOSerialBSDServiceValue);
+    if (!matching) return 0;
+    auto value = CFStringCreateWithCString(nullptr, path.c_str(), kCFStringEncodingUTF8);
+    if (!value) {
+        CFRelease(matching);
+        return 0;
+    }
+    io_iterator_t services = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &services) != KERN_SUCCESS) {
+        CFRelease(value);
+        return 0;
+    }
+    auto entry = IOIteratorNext(services);
+    while (entry) {
+        auto callout = IORegistryEntryCreateCFProperty(entry, CFSTR(kIOCalloutDeviceKey),
+                                                       kCFAllocatorDefault, 0);
+        const bool matches = callout && CFEqual(callout, value);
+        if (callout) CFRelease(callout);
+        if (matches) break;
+        IOObjectRelease(entry);
+        entry = IOIteratorNext(services);
+    }
+    IOObjectRelease(services);
+    CFRelease(value);
+
+    while (entry) {
+        if (IOObjectConformsTo(entry, "IOUSBHostDevice") || IOObjectConformsTo(entry, "IOUSBDevice")) {
+            uint64_t id = 0;
+            IORegistryEntryGetRegistryEntryID(entry, &id);
+            IOObjectRelease(entry);
+            return id;
+        }
+        io_registry_entry_t parent = 0;
+        const auto status = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent);
+        IOObjectRelease(entry);
+        if (status != KERN_SUCCESS) break;
+        entry = parent;
+    }
+    return 0;
+}
+
+struct Board {
+    std::string port;
+    int rate;
+    uint64_t usb_id;
+};
+
+std::string prompt(std::string_view label) {
+    std::cout << label << std::flush;
+    std::string input;
+    if (!std::getline(std::cin, input)) return "q";
+    return input;
+}
+
+std::vector<Board> select_boards() {
+    std::vector<Board> found;
+    std::set<uint64_t> discovered;
+    for (const auto& path : ports()) {
+        const auto usb_id = usb_device_id(path);
+        if (usb_id && discovered.contains(usb_id)) continue;
+        try {
+            Serial board(path.c_str());
+            identify(board);
+            const auto status = board.command("status", "STATUS ");
+            if (!status.contains(" bench=0 ")) fail("Bench firmware");
+            found.push_back({path, rate_from(status), usb_id});
+            if (usb_id) discovered.insert(usb_id);
+            std::cout << "  " << found.size() << "  " << path << "  " << found.back().rate << " Hz\n";
+        } catch (const std::exception& error) {
+            std::cout << "  " << path << "  " << error.what() << '\n';
+        }
+    }
+    if (found.empty()) {
+        std::cout << "No compatible ioAmp200W boards found. Connect via USB and close other serial apps.\n";
+        return {};
+    }
+    const auto input = prompt("Select board numbers separated by spaces, all, or Enter to cancel: ");
+    if (input == "all") return found;
+    std::istringstream selections(input);
+    std::vector<Board> selected;
+    std::string token;
+    while (selections >> token) {
+        size_t index = 0;
+        const auto result = std::from_chars(token.data(), token.data() + token.size(), index);
+        if (result.ec != std::errc{} || result.ptr != token.data() + token.size()
+            || index < 1 || index > found.size()) fail("Invalid board number");
+        const auto& board = found[index - 1];
+        if (std::none_of(selected.begin(), selected.end(),
+                         [&](const Board& existing) { return existing.port == board.port; }))
+            selected.push_back(board);
+    }
+    return selected;
+}
+
+enum class Mode { Default = 1, Voltage, Current, Power, Mic };
+constexpr std::array match_hz{125, 630, 2500};
+using Levels = std::array<double, match_hz.size()>;
+
+void require_same_device(const Board& device) {
+    if (device.usb_id && usb_device_id(device.port) != device.usb_id)
+        fail(device.port + " was disconnected. Rescan and select boards again.");
+}
+
+double telemetry_db(const Board& device, Mode mode) {
+    require_same_device(device);
+    Serial board(device.port.c_str());
+    identify(board);
+    const auto status = board.command("status", "STATUS ");
+    if (!status.contains(" audio=streaming ") || !status.contains(" amp=on "))
+        fail("Start the test tone on the selected board with its amplifier enabled");
+    if (rate_from(status) != device.rate) fail("Sample rate changed. Rescan the boards.");
+    std::array<double, 3> values{};
+    size_t accepted = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (accepted < values.size()) {
+        std::string line;
+        try {
+            line = board.read_line(deadline);
+        } catch (const std::exception& error) {
+            fail(std::string(error.what()) + ". Expected three complete streaming speaker telemetry reports.");
+        }
+        if (!line.starts_with("USB:mounted AUDIO:streaming/")) continue;
+        const auto speaker = line.find(" | SPK: ");
+        const auto flags = line.find(" | CLIP: ");
+        if (speaker == std::string::npos || flags == std::string::npos) continue;
+        double amps, volts, watts;
+        int clip, vsat, isat;
+        if (std::sscanf(line.c_str() + speaker, " | SPK: %lf A RMS | %lf V RMS | REAL:%lf W",
+                        &amps, &volts, &watts) != 3
+            || std::sscanf(line.c_str() + flags, " | CLIP: %d | VSAT: %d | ISAT: %d",
+                           &clip, &vsat, &isat) != 3) continue;
+        if (clip || vsat || isat) fail("Clipping or ADC saturation. Lower playback level and retry.");
+        const double value = mode == Mode::Voltage ? volts : mode == Mode::Current ? amps : watts;
+        if (!std::isfinite(value) || value <= 0.001) fail("Measurement is below the usable telemetry range");
+        values[accepted++] = value;
+    }
+    std::sort(values.begin(), values.end());
+    if (values.back() > values.front() * 1.25) fail("Measurement varies. Hold a steady test tone and retry.");
+    return (mode == Mode::Power ? 10 : 20) * std::log10(values[1]);
+}
+
+std::string select_mic() {
+    const auto source = prompt("Microphone source [1 MacBook mic, 2 external mic, Enter cancel]: ");
+    if (source.empty() || source == "q") return {};
+    if (source != "1" && source != "2") fail("Invalid microphone source");
+    if (std::system("command -v ffmpeg >/dev/null") != 0)
+        fail("Microphone capture requires ffmpeg with AVFoundation support");
+    std::cout << "Available audio inputs (choose from the audio section)\n" << std::flush;
+    // AVFoundation lists devices on stderr and then exits with an input error.
+    std::system("ffmpeg -hide_banner -f avfoundation -list_devices true -i '' 2>&1");
+    auto index = prompt(source == "1" ? "MacBook microphone index: " : "External microphone index: ");
+    if (index.empty() || index == "q") return {};
+    if (index.size() > 4 || index.find_first_not_of("0123456789") != std::string::npos)
+        fail("Enter the numeric audio input index");
+    return index;
+}
+
+double microphone_db(const std::string& index) {
+    // The input index is validated as decimal digits before building this command.
+    const std::string command = "ffmpeg -nostdin -hide_banner -f avfoundation -i ':" + index
+        + "' -t 3 -af astats -f null - 2>&1";
+    FILE* pipe = popen(command.c_str(), "r");
+    if (!pipe) fail("Cannot launch microphone capture");
+    char line[1024];
+    double rms = -INFINITY, peak = -INFINITY;
+    std::string error;
+    while (fgets(line, sizeof line, pipe)) {
+        std::string_view text(line);
+        if (const auto pos = text.find("RMS level dB: "); pos != text.npos)
+            std::sscanf(line + pos, "RMS level dB: %lf", &rms);
+        if (const auto pos = text.find("Peak level dB: "); pos != text.npos)
+            std::sscanf(line + pos, "Peak level dB: %lf", &peak);
+        if (text.contains("Error") || text.contains("denied")) error = line;
+    }
+    if (pclose(pipe) != 0)
+        fail("Microphone capture failed. Check its index and Terminal microphone permission. " + error);
+    if (!std::isfinite(rms) || rms < -65) fail("Microphone signal is too quiet");
+    if (!std::isfinite(peak) || peak >= -0.5) fail("Microphone signal is too loud");
+    return rms;
+}
+
+std::vector<Levels> measure(const std::vector<Board>& selected, Mode mode, const std::string& mic) {
+    std::vector<Levels> result;
+    for (const auto& device : selected) {
+        require_same_device(device);
+        std::cout << "\nRoute playback to " << device.port << " only.\n";
+        Levels measured{};
+        for (size_t band = 0; band < match_hz.size(); ++band) {
+            const auto hz = std::to_string(match_hz[band]);
+            while (true) {
+                const auto input = prompt("Play a steady " + hz + " Hz tone, then Enter to capture (q cancels): ");
+                if (input == "q") return {};
+                if (!input.empty()) continue;
+                try {
+                    measured[band] = mode == Mode::Mic ? microphone_db(mic) : telemetry_db(device, mode);
+                    std::cout << std::fixed << std::setprecision(2) << measured[band] << " dB\n";
+                    break;
+                } catch (const std::exception& error) {
+                    std::cout << error.what() << '\n';
+                }
+            }
+        }
+        result.push_back(measured);
+    }
+    return result;
+}
+
+Filters matching_filters(const Levels& measured, const Levels& target, int rate) {
+    auto preset = parse(R"({"bands":[]})");
+    auto* bands = field(preset.get(), "bands");
+    for (int hz : match_hz) {
+        auto band = parse(R"({"hz":0,"db":0.0,"q":1})");
+        json_object_set_int(field(band.get(), "hz"), hz);
+        json_object_array_add(bands, band.release());
+    }
+    Levels gains{};
+    auto best = design(preset.get(), rate);
+    auto loss = [&](const Filters& filters) {
+        double sum = 0;
+        for (size_t i = 0; i < match_hz.size(); ++i) {
+            const double diff = measured[i] + response_db(filters, rate, match_hz[i]) - target[i];
+            sum += diff * diff;
+        }
+        return sum;
+    };
+    double best_loss = loss(best);
+    for (double step : {4.0, 2.0, 1.0, 0.5, 0.25}) {
+        for (int pass = 0; pass < 4; ++pass) {
+            for (size_t i = 0; i < match_hz.size(); ++i) {
+                auto* gain = field(json_object_array_get_idx(bands, i), "db");
+                const double original = gains[i];
+                for (double direction : {-1.0, 1.0}) {
+                    const double trial = std::clamp(original + direction * step, -12.0, 0.0);
+                    json_object_set_double(gain, trial);
+                    const auto candidate = design(preset.get(), rate);
+                    const double score = loss(candidate);
+                    if (score < best_loss) {
+                        best = candidate;
+                        best_loss = score;
+                        gains[i] = trial;
+                    }
+                }
+                json_object_set_double(gain, gains[i]);
+            }
+        }
+    }
+    return best;
+}
+
+void show_match(const Levels& measured, const Levels& target, const Filters& filters, int rate) {
+    std::cout << "     Hz   Measured     Target  Predicted (dB)\n";
+    for (size_t i = 0; i < match_hz.size(); ++i)
+        std::cout << std::fixed << std::setprecision(2)
+                  << std::setw(7) << match_hz[i] << std::setw(11) << measured[i]
+                  << std::setw(11) << target[i]
+                  << std::setw(11) << measured[i] + response_db(filters, rate, match_hz[i]) << '\n';
+}
+
+bool program_boards(const std::vector<Board>& devices, const std::vector<Filters>& filters) {
+    if (prompt("Stop playback on every selected board. Type apply to program: ") != "apply") return false;
+
+    // Check every board before the first write and hold the serial ports through programming.
+    std::vector<std::unique_ptr<Serial>> connections;
+    std::vector<std::string> restore;
+    for (const auto& device : devices) {
+        require_same_device(device);
+        auto connection = std::make_unique<Serial>(device.port.c_str());
+        identify(*connection);
+        const auto status = connection->command("status", "STATUS ");
+        if (!status.contains(" audio=idle ") || !status.contains(" bench=0 ")
+            || rate_from(status) != device.rate)
+            fail(device.port + " must be idle at the previewed sample rate");
+        const auto amp = connection->command("amp status", "AMP_PWR: ");
+        restore.push_back(amp.contains(" mode=auto ") ? "amp auto"
+                         : amp.contains(" gpio=HIGH ") ? "amp on" : "amp off");
+        connections.push_back(std::move(connection));
+    }
+    bool success = true;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        auto& board = *connections[i];
+        try {
+            const auto amp = board.command("amp off", "AMP_PWR: ");
+            if (!amp.starts_with("AMP_PWR: gpio=LOW mode=manual ")) fail("Could not hold amplifier off");
+            apply(board, filters[i], devices[i].rate);
+            board.command(restore[i], "AMP_PWR: ");
+            std::cout << devices[i].port << "  EQ programmed and verified\n";
+        } catch (const std::exception& error) {
+            success = false;
+            std::cout << devices[i].port << "  " << error.what()
+                      << "\nCheck amplifier status before resuming playback.\n";
+        }
+    }
+    return success;
+}
+
+Json choose_preset() {
+    const auto path = prompt("Preset JSON path [Enter for flat, q cancels]: ");
+    if (path == "q") return Json(nullptr, json_object_put);
+    if (path.empty()) return parse(R"({"bands":[]})");
+    return load(path == "-" ? "./-" : path);
+}
+
+void run_mode(const std::vector<Board>& devices, Mode mode) {
+    std::vector<Filters> filters;
+    std::vector<Levels> measured;
+    Levels target{};
+    std::string mic;
+    if (mode == Mode::Default) {
+        const auto preset = choose_preset();
+        if (!preset) return;
+        for (const auto& device : devices) filters.push_back(design(preset.get(), device.rate));
+    } else {
+        if (mode == Mode::Mic) {
+            mic = select_mic();
+            if (mic.empty()) return;
+            std::cout << "Use the same microphone position and input gain for all captures.\n";
+        }
+        std::cout << "Start with flat EQ on each board. Use equal-level sine tones at a low, fixed playback level.\n"
+                     "Generate tones with eqctl test-tone HZ > tone.wav and play them in a second terminal.\n";
+        std::cout << (devices.size() == 1
+            ? "Target: the quietest measured band across the three test frequencies.\n"
+            : "Target: the lowest measured board at each test frequency.\n");
+        measured = measure(devices, mode, mic);
+        if (measured.empty()) return;
+        if (devices.size() == 1) {
+            target.fill(*std::min_element(measured[0].begin(), measured[0].end()));
+        } else {
+            target = measured.front();
+            for (const auto& levels : measured)
+                for (size_t i = 0; i < target.size(); ++i) target[i] = std::min(target[i], levels[i]);
+        }
+        for (size_t i = 0; i < devices.size(); ++i)
+            filters.push_back(matching_filters(measured[i], target, devices[i].rate));
+    }
+
+    for (size_t i = 0; i < devices.size(); ++i) {
+        std::cout << '\n' << devices[i].port << '\n';
+        if (!measured.empty()) show_match(measured[i], target, filters[i], devices[i].rate);
+        preview(filters[i], devices[i].rate);
+    }
+    if (!program_boards(devices, filters) || measured.empty()) return;
+    if (prompt("Type measure to check the applied result with the same test tones: ") != "measure") return;
+    const auto after = measure(devices, mode, mic);
+    for (size_t i = 0; i < after.size(); ++i) {
+        std::cout << '\n' << devices[i].port << "  Measured EQ effect\n";
+        for (size_t band = 0; band < match_hz.size(); ++band)
+            std::cout << std::setw(5) << match_hz[band] << " Hz  " << std::fixed << std::setprecision(2)
+                      << after[i][band] - measured[i][band] << " dB change,  "
+                      << after[i][band] - target[band] << " dB from target\n";
+    }
+}
+
+void write_tone(int hz) {
+    if (std::find(match_hz.begin(), match_hz.end(), hz) == match_hz.end())
+        fail("Use 125, 630, or 2500 Hz");
+    constexpr int rate = 48000;
+    constexpr int frames = rate * 30;
+    constexpr int fade = rate / 10;
+    auto little_endian = [](uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i)
+            std::cout.put(static_cast<char>((value >> (8 * i)) & 0xff));
+    };
+    std::cout << "RIFF";
+    little_endian(36 + frames * 4, 4);
+    std::cout << "WAVEfmt ";
+    little_endian(16, 4);        // PCM header length
+    little_endian(1, 2);         // PCM
+    little_endian(2, 2);         // stereo
+    little_endian(rate, 4);
+    little_endian(rate * 4, 4);
+    little_endian(4, 2);         // bytes per stereo frame
+    little_endian(16, 2);        // bits per sample
+    std::cout << "data";
+    little_endian(frames * 4, 4);
+    for (int i = 0; i < frames; ++i) {
+        const double envelope = std::min({1.0, double(i) / fade, double(frames - 1 - i) / fade});
+        const auto value = static_cast<int16_t>(1036 * envelope * std::sin(2 * std::numbers::pi * hz * i / rate));
+        little_endian(static_cast<uint16_t>(value), 2);
+        little_endian(static_cast<uint16_t>(value), 2);
+    }
+    std::cout.flush();
+    if (!std::cout) fail("Could not write test tone WAV");
+}
+
+void session() {
+    std::cout << "ioAmp200W EQ Controller\n";
+    std::vector<Board> selected;
+    bool scan = true;
+    while (true) {
+        try {
+            if (scan) {
+                scan = false;
+                selected = select_boards();
+            }
+            std::cout << "\n" << selected.size() << " board(s) selected\n";
+            for (const auto& board : selected) std::cout << "  " << board.port << '\n';
+            std::cout << "\n  1  Default / preset        2  Voltage matched\n"
+                         "  3  Current matched         4  Real power matched\n"
+                         "  5  Microphone matched      r  Rescan and select boards\n"
+                         "  q  Quit\n";
+            const auto choice = prompt("Mode: ");
+            if (choice == "q") return;
+            if (choice == "r") {
+                scan = true;
+            } else if (choice.size() == 1 && choice[0] >= '1' && choice[0] <= '5') {
+                if (selected.empty() && choice == "1") {
+                    const auto preset = choose_preset();
+                    if (preset) preview(design(preset.get(), 48000), 48000);
+                } else if (selected.empty()) {
+                    std::cout << "Connect a board and rescan first.\n";
+                } else {
+                    run_mode(selected, static_cast<Mode>(choice[0] - '0'));
+                }
+            }
+        } catch (const std::exception& error) {
+            std::cout << error.what() << '\n';
+        }
+    }
+}
+
 int main(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "help";
-    if (command == "ports" && argc == 2) {
-        for (const auto& entry : std::filesystem::directory_iterator("/dev")) {
-            if (entry.path().filename().string().starts_with("cu.usbmodem"))
-                std::cout << entry.path().string() << '\n';
-        }
+    if (argc == 1 || (command == "interactive" && argc == 2)) {
+        session();
+    } else if (command == "test-tone" && argc == 3) {
+        const std::string_view arg = argv[2];
+        int hz;
+        const auto result = std::from_chars(arg.data(), arg.data() + arg.size(), hz);
+        if (result.ec != std::errc{} || result.ptr != arg.data() + arg.size()) fail("Invalid tone frequency");
+        if (isatty(STDOUT_FILENO)) fail("Redirect the test tone to a WAV file");
+        write_tone(hz);
+    } else if (command == "ports" && argc == 2) {
+        for (const auto& path : ports()) std::cout << path << '\n';
     } else if ((command == "suggest" && argc == 4) || (command == "validate" && argc == 3)) {
         auto preset = command == "validate" ? load(argv[2]) : suggest(argv[2], argv[3]);
         design(preset.get(), 48000);
@@ -376,7 +836,9 @@ int main(int argc, char** argv) try {
         identify(board);
         std::cout << board.command("amp auto", "AMP_PWR: ") << '\n';
     } else {
-        std::cout << "eqctl ports\n"
+        std::cout << "eqctl [interactive]\n"
+                     "eqctl test-tone HZ > tone.wav\n"
+                     "eqctl ports\n"
                      "eqctl status PORT\n"
                      "eqctl suggest MODEL \"sound you want\"\n"
                      "eqctl preview RATE PRESET.json\n"
