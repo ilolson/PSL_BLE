@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+model="${EQ_MLX_MODEL:-$HOME/.lmstudio/models/lmstudio-community/Qwen3.5-9B-MLX-4bit}"
+if [[ $# -lt 2 || ( "$1" != suggest && "$1" != tune ) ||
+      ( "$1" == suggest && $# != 2 ) || ( "$1" == tune && $# != 3 ) ]]; then
+    echo 'Usage: ./eqctl-mlx suggest "listening request" | ./eqctl-mlx tune PORT "listening request"' >&2
+    exit 2
+fi
+if [[ ! -x build/eqctl ]]; then
+    echo 'Build eqctl with cmake -S . -B build && cmake --build build' >&2
+    exit 1
+fi
+if [[ -z "${EQ_MLX_PYTHON:-}" ]]; then
+    launcher="$(command -v mlx_lm.generate || true)"
+    if [[ -z "$launcher" ]]; then
+        echo 'Install mlx-lm or set EQ_MLX_PYTHON to its Python interpreter' >&2
+        exit 1
+    fi
+    read -r shebang < "$launcher"
+    EQ_MLX_PYTHON="${shebang#\#!}"
+fi
+preset="$("$EQ_MLX_PYTHON" mlx_preset.py "$model" "${!#}")"
+if [[ "$1" == suggest ]]; then
+    printf '%s\n' "$preset" | build/eqctl validate -
+else
+    printf '%s\n' "$preset" | build/eqctl apply "$2" -
+fi
